@@ -1,6 +1,6 @@
 # Optimera fakturaparser og kategoriserer – Streamlit-versjon
-# Kombinerer: PDF-filtrering + parsing + kategorisering + Excel-nedlasting
-# Basert på OptimeraFakturaRev02.py
+# Samme logikk som den lokale Flask-appen, men med Streamlit som brukergrensesnitt.
+# Kjør lokalt:  streamlit run OptimeraFaktura_streamlit.py
 
 import re
 import hashlib
@@ -16,7 +16,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import pdfplumber
 from pypdf import PdfReader
 import pandas as pd
-import streamlit as st
 from openpyxl import load_workbook
 
 warnings.filterwarnings('ignore')
@@ -711,830 +710,804 @@ class InvoiceParser:
             return None
 
 
+
+
 # ============================================================================
-# DEL 3: KATEGORISERING (basert på Fakturasplitter)
+# DEL 3: LOKAL APP, KATEGORISERING OG EXCEL-EKSPORT
 # ============================================================================
 
-def normaliser_id(ser):
-    """Kast til str, trim, fjern mellomrom. Håndter tall riktig."""
-
-    def clean_val(val):
-        if pd.isna(val):
-            return ""
-        # Hvis det er et tall (int eller float), konverter til int først
-        if isinstance(val, (int, float)):
-            # Fjern desimaler hvis det er et heltall
-            if val == int(val):
-                return str(int(val)).strip().replace(" ", "")
-            else:
-                return str(val).strip().replace(" ", "")
-        # Ellers vanlig string-behandling
-        return str(val).strip().replace(" ", "")
-
-    return ser.apply(clean_val)
 
 
-def serie_tom(ser):
-    """Sjekk om serie er tom/NaN/blank."""
-    return ser.isna() | (ser.astype(str).str.strip() == "") | (
-        ser.astype(str).str.strip().str.lower().isin(["nan", "none"]))
+# ============================================================================
+# DEL 3: KATEGORISERING OG EXCEL-EKSPORT (uendret fra den lokale appen)
+# ============================================================================
+
+import atexit
+import shutil
+import streamlit as st
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
 
 
-def finn_kolonnenavn(df, søk):
-    """finn kolonne som inneholder søkeord (case-insensitive)."""
-    søk = søk.lower()
-    for kol in df.columns:
-        if søk in str(kol).lower().strip():
-            return kol
+def clean_text(value: Any) -> str:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return ""
+    text = str(value).strip()
+    if text.lower() in {"nan", "none", "nat"}:
+        return ""
+    if re.fullmatch(r"-?\d+\.0", text):
+        text = text[:-2]
+    return text
+
+
+def norm_id(value: Any) -> str:
+    return clean_text(value).replace(" ", "")
+
+
+def norm_key(value: Any) -> str:
+    return " ".join(clean_text(value).casefold().split())
+
+
+def amount_to_float(value: Any) -> Optional[float]:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    return InvoiceParser()._to_float_no(str(value))
+
+
+def is_blank(value: Any) -> bool:
+    return clean_text(value) == ""
+
+
+def read_sheet(path: Path, name: str, required: bool = False) -> pd.DataFrame:
+    try:
+        df = pd.read_excel(path, sheet_name=name, engine="openpyxl", dtype=str)
+    except ValueError:
+        if required:
+            raise ValueError(f"Kategoriseringsfilen mangler arket '{name}'.")
+        return pd.DataFrame()
+    df.columns = [clean_text(c) for c in df.columns]
+    for column in df.columns:
+        df[column] = df[column].map(clean_text)
+    return df
+
+
+def ensure_columns(df: pd.DataFrame, columns: List[str]) -> pd.DataFrame:
+    result = df.copy()
+    for column in columns:
+        if column not in result.columns:
+            result[column] = ""
+    return result[columns]
+
+
+DB_COLUMNS = [
+    "Artnr", "Nobbnr", "Beskrivelse", "Varegruppenummer",
+    "Varegruppenavn", "Spesifikasjon", "Frikode",
+]
+
+
+def load_database(path: Path) -> Dict[str, Any]:
+    lines = ensure_columns(read_sheet(path, "Linjer", required=True), DB_COLUMNS)
+    own = ensure_columns(read_sheet(path, "Egne"), DB_COLUMNS)
+    variation = ensure_columns(
+        read_sheet(path, "Variasjon"),
+        ["Varegruppenavn", "Spesifikasjon", "Fag", "Område", "Frikode"],
+    )
+    codes = ensure_columns(read_sheet(path, "Koder"), ["Fag", "Område"])
+    groups = read_sheet(path, "Varegrupper")
+    if not own.empty:
+        nonempty_mask = own.apply(lambda row: any(clean_text(v) for v in row), axis=1)
+        own = own.loc[nonempty_mask].reset_index(drop=True)
+    fag_to_area = {
+        norm_id(row["Fag"]): clean_text(row["Område"])
+        for _, row in codes.iterrows() if norm_id(row["Fag"])
+    }
+    if not fag_to_area:
+        raise ValueError("Arket 'Koder' inneholder ingen gyldige koblinger mellom fag og område.")
+    return {
+        "Linjer": lines, "Egne": own, "Variasjon": variation,
+        "Koder": codes, "Varegrupper": groups, "fag_to_area": fag_to_area,
+    }
+
+
+def first_match(df: pd.DataFrame, nobb: str, art: str) -> Optional[pd.Series]:
+    if df.empty:
+        return None
+    if nobb and "Nobbnr" in df.columns:
+        matches = df[df["Nobbnr"].map(norm_id) == nobb]
+        if not matches.empty:
+            return matches.iloc[0]
+    if art and "Artnr" in df.columns:
+        matches = df[df["Artnr"].map(norm_id) == art]
+        if not matches.empty:
+            return matches.iloc[0]
     return None
 
 
-def kategoriser_og_eksporter(df_varelinjer_parsed: pd.DataFrame, varelinjer_kategorisert_fil: str, output_file: str,
-                             debug: bool = False):
+def variation_match(df: pd.DataFrame, group_name: str, fag: str) -> Optional[pd.Series]:
+    if df.empty or not group_name or not fag:
+        return None
+    matches = df[
+        (df["Varegruppenavn"].map(norm_key) == norm_key(group_name)) &
+        (df["Fag"].map(norm_id) == norm_id(fag))
+    ]
+    return None if matches.empty else matches.iloc[0]
+
+
+def categorise_lines(lines: pd.DataFrame, database: Dict[str, Any]) -> pd.DataFrame:
+    """Prioritet: Egne -> Variasjon (varegruppe + fag) -> Linjer."""
+    result = lines.copy()
+    for column in ["Spesifikasjon", "Frikode", "Varegruppenavn", "Kilde", "Fag", "Område"]:
+        if column not in result.columns:
+            result[column] = ""
+    for idx, row in result.iterrows():
+        nobb, art = norm_id(row.get("Nobbnr")), norm_id(row.get("Artnr"))
+        fag = norm_id(row.get("Fag"))
+        own = first_match(database["Egne"], nobb, art)
+        base = first_match(database["Linjer"], nobb, art)
+        if own is not None:
+            chosen = own
+            source = "Egne"
+            group_name = clean_text(own.get("Varegruppenavn")) or (
+                clean_text(base.get("Varegruppenavn")) if base is not None else ""
+            )
+        else:
+            group_name = clean_text(base.get("Varegruppenavn")) if base is not None else ""
+            varied = variation_match(database["Variasjon"], group_name, fag)
+            if varied is not None:
+                chosen, source = varied, "Variasjon"
+            elif base is not None:
+                chosen, source = base, "Linjer"
+            else:
+                chosen, source = None, "Ukjent"
+        result.at[idx, "Varegruppenavn"] = group_name
+        result.at[idx, "Spesifikasjon"] = clean_text(chosen.get("Spesifikasjon")) if chosen is not None else ""
+        result.at[idx, "Frikode"] = clean_text(chosen.get("Frikode")) if chosen is not None else ""
+        result.at[idx, "Kilde"] = source
+        result.at[idx, "Område"] = database["fag_to_area"].get(fag, "")
+    return result
+
+
+def remove_zero_amounts(lines: pd.DataFrame) -> Tuple[pd.DataFrame, int]:
+    """Fjern Beløp = 0. Ugyldige/tomme beløp beholdes for kontroll."""
+    if "Beløp" not in lines.columns:
+        return lines.copy(), 0
+    numeric = lines["Beløp"].map(amount_to_float)
+    zero_mask = numeric.notna() & numeric.abs().le(0.000001)
+    result = lines.loc[~zero_mask].copy().reset_index(drop=True)
+    result["Beløp"] = numeric.loc[~zero_mask].values
+    return result, int(zero_mask.sum())
+
+
+def build_specification_options(database: Dict[str, Any]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, str]] = []
+    for sheet_name in ["Varegrupper", "Variasjon", "Linjer", "Egne"]:
+        df = database.get(sheet_name, pd.DataFrame())
+        if df.empty or "Spesifikasjon" not in df.columns:
+            continue
+        for _, row in df.iterrows():
+            spec = clean_text(row.get("Spesifikasjon"))
+            if spec:
+                rows.append({"Spesifikasjon": spec, "Frikode": clean_text(row.get("Frikode")), "Kilde": sheet_name})
+    counts: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for row in rows:
+        key = (row["Spesifikasjon"], row["Frikode"])
+        if key not in counts:
+            counts[key] = {**row, "Antall": 0, "Kilder": set()}
+        counts[key]["Antall"] += 1
+        counts[key]["Kilder"].add(row["Kilde"])
+    options = [{
+        "Spesifikasjon": spec, "Frikode": frikode,
+        "Antall": data["Antall"], "Kilder": ", ".join(sorted(data["Kilder"])),
+    } for (spec, frikode), data in counts.items()]
+    return sorted(options, key=lambda x: (x["Spesifikasjon"].casefold(), x["Frikode"].casefold()))
+
+
+def unknown_products(lines: pd.DataFrame) -> List[Dict[str, Any]]:
+    unknown = lines[lines["Spesifikasjon"].map(is_blank)].copy()
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for _, row in unknown.iterrows():
+        nobb, art, desc = norm_id(row.get("Nobbnr")), norm_id(row.get("Artnr")), clean_text(row.get("Beskrivelse"))
+        raw_key = f"N:{nobb}" if nobb else (f"A:{art}" if art else f"D:{norm_key(desc)}")
+        item_id = hashlib.sha1(raw_key.encode("utf-8")).hexdigest()[:16]
+        amount = amount_to_float(row.get("Beløp")) or 0.0
+        if item_id not in grouped:
+            grouped[item_id] = {
+                "id": item_id, "Artnr": art, "Nobbnr": nobb, "Beskrivelse": desc,
+                "Varegruppenavn": clean_text(row.get("Varegruppenavn")),
+                "Fakturaer": set(), "Beløp": 0.0, "Linjer": 0,
+            }
+        grouped[item_id]["Beløp"] += amount
+        grouped[item_id]["Linjer"] += 1
+        invoice = clean_text(row.get("Fakturanr"))
+        if invoice:
+            grouped[item_id]["Fakturaer"].add(invoice)
+    products = []
+    for item in grouped.values():
+        item["Fakturaer"] = ", ".join(sorted(item["Fakturaer"]))
+        products.append(item)
+    return sorted(products, key=lambda x: (x["Beskrivelse"].casefold(), x["Nobbnr"], x["Artnr"]))
+
+
+def upsert_own_product(database: Dict[str, Any], product: Dict[str, Any], spec: str, frikode: str) -> None:
+    own = database["Egne"].copy()
+    nobb, art = norm_id(product.get("Nobbnr")), norm_id(product.get("Artnr"))
+    matches = pd.Series(False, index=own.index)
+    if nobb:
+        matches = own["Nobbnr"].map(norm_id) == nobb
+    elif art:
+        matches = own["Artnr"].map(norm_id) == art
+    row = {
+        "Artnr": art, "Nobbnr": nobb, "Beskrivelse": clean_text(product.get("Beskrivelse")),
+        "Varegruppenummer": "", "Varegruppenavn": clean_text(product.get("Varegruppenavn")),
+        "Spesifikasjon": clean_text(spec), "Frikode": clean_text(frikode),
+    }
+    if matches.any():
+        target = own.index[matches][0]
+        for column, value in row.items():
+            own.at[target, column] = value
+    else:
+        own = pd.concat([own, pd.DataFrame([row])], ignore_index=True)
+    database["Egne"] = ensure_columns(own, DB_COLUMNS)
+
+
+def format_amount(value: Any) -> str:
+    number = amount_to_float(value)
+    if number is None:
+        return clean_text(value)
+    return f"{number:,.2f}".replace(",", "X").replace(".", ",").replace("X", " ")
+
+
+def output_workbook(lines: pd.DataFrame) -> io.BytesIO:
+    safe, _ = remove_zero_amounts(lines.copy())
+    needed = ["Fakturanr", "Artnr", "Nobbnr", "Beskrivelse", "Spesifikasjon", "Fag", "Område", "Frikode", "Beløp", "Kilde"]
+    for column in needed:
+        if column not in safe.columns:
+            safe[column] = ""
+    overview = safe[needed].copy()
+    unknown = overview[overview["Spesifikasjon"].map(is_blank)][[
+        "Fakturanr", "Artnr", "Nobbnr", "Beskrivelse", "Spesifikasjon", "Fag", "Område", "Frikode", "Beløp"
+    ]].copy()
+    variation = overview[overview["Kilde"] == "Variasjon"].copy()
+    source = overview[~overview["Spesifikasjon"].map(is_blank)].copy()
+    if source.empty:
+        categorised = pd.DataFrame(columns=["Fakturanr", "Spesifikasjon", "Fag", "Område", "Frikode", "Summert Beløp"])
+    else:
+        categorised = source.groupby(
+            ["Fakturanr", "Spesifikasjon", "Fag", "Område", "Frikode"], dropna=False, as_index=False
+        )["Beløp"].sum().rename(columns={"Beløp": "Summert Beløp"})
+    stream = io.BytesIO()
+    with pd.ExcelWriter(stream, engine="openpyxl") as writer:
+        categorised.to_excel(writer, sheet_name="Kategorisert", index=False)
+        overview.to_excel(writer, sheet_name="Vareoversikt", index=False)
+        unknown.to_excel(writer, sheet_name="Ukjente varer", index=False)
+        variation.to_excel(writer, sheet_name="Varer med variasjon", index=False)
+    stream.seek(0)
+    wb = load_workbook(stream)
+    for ws in wb.worksheets:
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+        for cell in ws[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="1F4E78")
+        for column_cells in ws.columns:
+            width = min(max(len(clean_text(c.value)) for c in column_cells) + 2, 55)
+            ws.column_dimensions[get_column_letter(column_cells[0].column)].width = max(width, 10)
+    out = io.BytesIO(); wb.save(out); out.seek(0)
+    return out
+
+
+def updated_category_workbook(category_path: Path, database: Dict[str, Any]) -> io.BytesIO:
+    keep_vba = category_path.suffix.lower() == ".xlsm"
+    wb = load_workbook(category_path, keep_vba=keep_vba)
+    if "Egne" not in wb.sheetnames:
+        ws = wb.create_sheet("Egne", 0)
+    else:
+        ws = wb["Egne"]
+        if ws.max_row:
+            ws.delete_rows(1, ws.max_row)
+    own = ensure_columns(database["Egne"], DB_COLUMNS)
+    for col_idx, header in enumerate(DB_COLUMNS, start=1):
+        cell = ws.cell(1, col_idx, header)
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="1F4E78")
+    for row_idx, (_, row) in enumerate(own.iterrows(), start=2):
+        for col_idx, header in enumerate(DB_COLUMNS, start=1):
+            ws.cell(row_idx, col_idx, clean_text(row.get(header)))
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(DB_COLUMNS))}{max(ws.max_row, 1)}"
+    for idx, header in enumerate(DB_COLUMNS, start=1):
+        max_len = max([len(header)] + [len(clean_text(v)) for v in own[header].head(500)])
+        ws.column_dimensions[get_column_letter(idx)].width = min(max(max_len + 2, 12), 55)
+    out = io.BytesIO(); wb.save(out); out.seek(0)
+    return out
+
+
+# ============================================================================
+# DEL 4: STREAMLIT-APP (erstatter Flask-delen)
+# ============================================================================
+
+SPREADSHEET_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+PAGES = ["Last opp", "Varelinjer og fag", "Administrer varer", "Last ned"]
+
+# Nøkler i st.session_state som hører til en "behandling" og nullstilles ved ny opplasting
+RESULT_KEYS = [
+    "lines", "database", "zero_removed", "file_results", "temp_dir",
+    "category_path", "category_name", "category_bytes", "unknown", "spec_options",
+]
+
+TEMP_DIRS: List[Path] = []
+
+
+def cleanup_temp_dirs() -> None:
+    for path in TEMP_DIRS:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+atexit.register(cleanup_temp_dirs)
+
+
+# ----------------------------------------------------------------------------
+# Hjelpefunksjoner for Streamlit
+# ----------------------------------------------------------------------------
+
+def flash(message: str, category: str = "success") -> None:
+    """Lagre en melding som vises øverst ved neste kjøring (som flash i Flask)."""
+    st.session_state.setdefault("_flashes", []).append((category, message))
+
+
+def show_flashes() -> None:
+    for category, message in st.session_state.pop("_flashes", []):
+        if category == "success":
+            st.success(message)
+        elif category == "warning":
+            st.warning(message)
+        elif category == "error":
+            st.error(message)
+        else:
+            st.info(message)
+
+
+def goto(page: str) -> None:
+    """Bytt side (brukes i stedet for redirect i Flask)."""
+    st.session_state["_goto"] = page
+    st.rerun()
+
+
+def require_ready() -> bool:
+    if "lines" not in st.session_state or "database" not in st.session_state:
+        flash("Last opp og les fakturaene først.", "warning")
+        goto("Last opp")
+    return True
+
+
+def refresh_derived() -> None:
+    """Beregn lister som brukes på flere sider. Kjøres etter hver endring av linjer/database."""
+    st.session_state["unknown"] = unknown_products(st.session_state["lines"])
+    st.session_state["spec_options"] = build_specification_options(st.session_state["database"])
+
+
+def reset_selection(name: str) -> None:
+    st.session_state[f"sel_{name}"] = set()
+    st.session_state[f"ver_{name}"] = st.session_state.get(f"ver_{name}", 0) + 1
+
+
+def filter_view(view: pd.DataFrame, query: str, skip_columns: List[str]) -> pd.DataFrame:
+    """Fritekstsøk på tvers av alle synlige kolonner (som søkefeltet i den lokale appen)."""
+    q = (query or "").strip().casefold()
+    if not q or view.empty:
+        return view
+    columns = [c for c in view.columns if c not in skip_columns]
+    haystack = view[columns].astype(str).agg(" ".join, axis=1).str.casefold()
+    return view[haystack.str.contains(q, regex=False)]
+
+
+def selection_table(view: pd.DataFrame, name: str, height: int = 600) -> set:
     """
-    Tar inn parsed varelinjer (DataFrame) og varelinjer_kategorisert (Excel-fil),
-    kobler dem sammen og eksporterer til output_file.
+    Tabell med avkrysningsbokser. 'view' må ha kolonnen '_id' (skjules).
+    Valgene huskes i st.session_state selv om søket endres.
+    Returnerer settet med valgte ID-er.
     """
+    sel_key, ver_key = f"sel_{name}", f"ver_{name}"
+    st.session_state.setdefault(sel_key, set())
+    st.session_state.setdefault(ver_key, 0)
 
-    # Les varelinjer_kategorisert - FANEN "Linjer"
-    # dtype=str: les alt som tekst. Uten dette gjør pandas en kolonne med tomme celler om til
-    # desimaltall (21258439 -> "21258439.0"), og da matcher ikke Nobbnr/Artnr mot fakturaen.
-    df_varelinjer_kat = pd.read_excel(varelinjer_kategorisert_fil, sheet_name="Linjer", engine="openpyxl", dtype=str)
-    print(f"  ✓ Leste {len(df_varelinjer_kat)} rader fra 'Linjer'-fanen")
+    ids = view["_id"].astype(str).tolist()
+    n = len(ids)
 
-    # --- PATCH: tving alle kolonner til tekst (eliminerer float/NaN i EXE) ---
-    for _col in df_varelinjer_kat.columns:
-        df_varelinjer_kat[_col] = df_varelinjer_kat[_col].astype(str).replace("nan", "").fillna("")
+    # Knapper for å velge/fjerne valg (utføres før tabellen bygges)
+    c1, c2, c3, c4, c5, c6 = st.columns([1.3, 1.1, 1, 1, 1.3, 1.5], vertical_alignment="bottom")
+    if c1.button("Velg synlige", key=f"{name}_all"):
+        st.session_state[sel_key] = set(st.session_state[sel_key]) | set(ids)
+        st.session_state[ver_key] += 1
+    if c2.button("Fjern valg", key=f"{name}_none"):
+        st.session_state[sel_key] = set(st.session_state[sel_key]) - set(ids)
+        st.session_state[ver_key] += 1
+    start = c3.number_input("Fra #", min_value=1, max_value=max(n, 1), value=1, step=1, key=f"{name}_from_{n}")
+    end = c4.number_input("Til #", min_value=1, max_value=max(n, 1), value=max(n, 1), step=1, key=f"{name}_to_{n}")
+    if c5.button("Velg område", key=f"{name}_range", disabled=(n == 0)):
+        lo, hi = sorted((int(start), int(end)))
+        st.session_state[sel_key] = set(st.session_state[sel_key]) | set(ids[lo - 1:hi])
+        st.session_state[ver_key] += 1
+    count_placeholder = c6.empty()
 
-    # Trim kolonnenavn
-    df_varelinjer_parsed.columns = df_varelinjer_parsed.columns.map(lambda x: str(x).strip())
+    selected = set(st.session_state[sel_key])
+    table = view.drop(columns=["_id"]).copy()
+    table.insert(0, "Velg", [i in selected for i in ids])
+    table.insert(1, "#", list(range(1, n + 1)))
 
-    # --- PATCH: tving alle parsed-kolonner til tekst ---
-    for _col in df_varelinjer_parsed.columns:
-        df_varelinjer_parsed[_col] = df_varelinjer_parsed[_col].astype(str).replace("nan", "").fillna("")
+    # Nøkkelen endres når utvalget (søk) eller versjonen endres, slik at gamle redigeringer ikke henger igjen
+    ids_hash = hashlib.sha1("|".join(ids).encode("utf-8")).hexdigest()[:10]
+    editor_key = f"{name}_editor_{st.session_state[ver_key]}_{ids_hash}"
 
-    df_varelinjer_kat.columns = df_varelinjer_kat.columns.map(lambda x: str(x).strip())
-
-    # Finn kolonner i parsed data
-    kol_fakturanr = finn_kolonnenavn(df_varelinjer_parsed, "fakturanr")
-    kol_beløp = finn_kolonnenavn(df_varelinjer_parsed, "beløp")
-    kol_beskrivelse = finn_kolonnenavn(df_varelinjer_parsed, "beskrivelse") or "Beskrivelse"
-    kol_nobbnr = finn_kolonnenavn(df_varelinjer_parsed, "nobbnr")
-    kol_artnr = finn_kolonnenavn(df_varelinjer_parsed, "artnr")
-
-    if kol_fakturanr is None or kol_beløp is None:
-        raise ValueError("Fant ikke påkrevde kolonner: 'fakturanr' og 'beløp' må finnes.")
-
-    if kol_beskrivelse not in df_varelinjer_parsed.columns:
-        df_varelinjer_parsed[kol_beskrivelse] = ""
-
-    # Normaliser ID-kolonner
-    if kol_nobbnr and kol_nobbnr in df_varelinjer_parsed.columns:
-        df_varelinjer_parsed[kol_nobbnr] = normaliser_id(df_varelinjer_parsed[kol_nobbnr].astype(str))
-    if kol_artnr and kol_artnr in df_varelinjer_parsed.columns:
-        df_varelinjer_parsed[kol_artnr] = normaliser_id(df_varelinjer_parsed[kol_artnr].astype(str))
-
-    # Behold KUN varer med kode
-    if kol_nobbnr or kol_artnr:
-        mask_kode = pd.Series([False] * len(df_varelinjer_parsed), index=df_varelinjer_parsed.index)
-        if kol_nobbnr:
-            mask_kode = mask_kode | (~serie_tom(df_varelinjer_parsed[kol_nobbnr]))
-        if kol_artnr:
-            mask_kode = mask_kode | (~serie_tom(df_varelinjer_parsed[kol_artnr]))
-        df_varelinjer_parsed = df_varelinjer_parsed[mask_kode].copy()
-
-    # Finn kolonner i varelinjer_kategorisert
-    kol_vare_nobbnr = finn_kolonnenavn(df_varelinjer_kat, "nobbnr")
-    kol_vare_artnr = finn_kolonnenavn(df_varelinjer_kat, "artnr")
-    kol_spesifikasjon = finn_kolonnenavn(df_varelinjer_kat, "spesifikasjon")
-    kol_frikode = finn_kolonnenavn(df_varelinjer_kat, "frikode")
-
-    # Normaliser ID-kolonner i varelinjer_kat
-    if kol_vare_nobbnr and kol_vare_nobbnr in df_varelinjer_kat.columns:
-        df_varelinjer_kat[kol_vare_nobbnr] = normaliser_id(df_varelinjer_kat[kol_vare_nobbnr].astype(str))
-    if kol_vare_artnr and kol_vare_artnr in df_varelinjer_kat.columns:
-        df_varelinjer_kat[kol_vare_artnr] = normaliser_id(df_varelinjer_kat[kol_vare_artnr].astype(str))
-
-    kategori_kolonner = ["Spesifikasjon", "Frikode"]
-
-    # Trekk kategorier inn på parsed data
-    def hent_kategorier(rad):
-        nobb = rad.get(kol_nobbnr) if kol_nobbnr else None
-        art = rad.get(kol_artnr) if kol_artnr else None
-        tom = pd.Series({"Spesifikasjon": None, "Frikode": None})
-
-        # Normaliser verdier for matching - håndter tall riktig
-        def normalize_id(val):
-            if pd.isna(val):
-                return None
-            if isinstance(val, (int, float)):
-                if val == int(val):
-                    return str(int(val)).strip().replace(" ", "")
-                else:
-                    return str(val).strip().replace(" ", "")
-            return str(val).strip().replace(" ", "")
-
-        nobb_norm = normalize_id(nobb)
-        art_norm = normalize_id(art)
-
-        def category_values(match):
-            return pd.Series({
-                "Spesifikasjon": match[kol_spesifikasjon] if kol_spesifikasjon else None,
-                "Frikode": match[kol_frikode] if kol_frikode else None,
-            })
-
-        # Prioriter Nobbnr først i "Linjer"
-        if nobb_norm and kol_vare_nobbnr:
-            treff = df_varelinjer_kat[df_varelinjer_kat[kol_vare_nobbnr] == nobb_norm]
-            if not treff.empty:
-                return category_values(treff.iloc[0])
-
-        # Hvis ingen Nobbnr-treff, prøv Artnr i "Linjer"
-        if art_norm and kol_vare_artnr:
-            treff = df_varelinjer_kat[df_varelinjer_kat[kol_vare_artnr] == art_norm]
-            if not treff.empty:
-                return category_values(treff.iloc[0])
-
-        return tom
-
-    df_varelinjer_parsed[kategori_kolonner] = df_varelinjer_parsed.apply(hent_kategorier, axis=1)
-
-    # Debug: Vis hvor mange som fikk kategorier
-    antall_med_kat = df_varelinjer_parsed[kategori_kolonner].notna().any(axis=1).sum()
-    antall_total = len(df_varelinjer_parsed)
-    print(f"  ✓ {antall_med_kat} av {antall_total} varelinjer fikk kategorier")
-    print(f"  → {antall_total - antall_med_kat} varelinjer uten kategorier")
-
-    if "Fag" not in df_varelinjer_parsed.columns:
-        df_varelinjer_parsed["Fag"] = ""
-    if "Område" not in df_varelinjer_parsed.columns:
-        df_varelinjer_parsed["Område"] = ""
-
-    # Bygg Vareoversikt
-    vareoversikt = pd.DataFrame({
-        "Varelinje": (
-            df_varelinjer_parsed["Varelinje"]
-            if "Varelinje" in df_varelinjer_parsed.columns
-            else range(1, len(df_varelinjer_parsed) + 1)
-        ),
-        "Fakturanr": df_varelinjer_parsed[kol_fakturanr],
-        "Spesifikasjon": df_varelinjer_parsed["Spesifikasjon"],
-        "Fag": df_varelinjer_parsed["Fag"],
-        "Område": df_varelinjer_parsed["Område"],
-        "Frikode": df_varelinjer_parsed["Frikode"],
-        "Beskrivelse": df_varelinjer_parsed[kol_beskrivelse],
-        "Beløp": pd.to_numeric(df_varelinjer_parsed[kol_beløp].apply(
-            lambda x: InvoiceParser()._to_float_no(x) if isinstance(x, str) else x), errors="coerce"),
-        "Nobbnr": df_varelinjer_parsed[kol_nobbnr] if kol_nobbnr in df_varelinjer_parsed.columns else "",
-        "Artnr": df_varelinjer_parsed[kol_artnr] if kol_artnr in df_varelinjer_parsed.columns else "",
-    })
-
-    # Ukjente varer - varer uten Spesifikasjon eller Frikode
-    def er_tom(val):
-        """Sjekk om verdi er tom (None, NaN, tom string, 'nan' som string)"""
-        if pd.isna(val):
-            return True
-        if isinstance(val, str) and val.strip() in ['', 'nan', 'None']:
-            return True
-        return False
-
-    ukjente_mask = (
-            vareoversikt['Spesifikasjon'].apply(er_tom) &
-            vareoversikt['Frikode'].apply(er_tom)
+    edited = st.data_editor(
+        table,
+        key=editor_key,
+        hide_index=True,
+        width="stretch",
+        height=height,
+        disabled=[c for c in table.columns if c != "Velg"],
+        column_config={
+            "Velg": st.column_config.CheckboxColumn("Velg", width="small"),
+            "#": st.column_config.NumberColumn("#", width="small"),
+        },
     )
 
-    ukjente_varer = vareoversikt[ukjente_mask].copy()
+    checked = {i for i, flag in zip(ids, edited["Velg"].tolist()) if bool(flag)}
+    selected = (selected - set(ids)) | checked
+    st.session_state[sel_key] = selected
+    count_placeholder.markdown(f"**{len(selected)} valgt**")
+    return selected
 
-    # Bare ta med relevante kolonner
-    ukjente_varer = ukjente_varer[["Fakturanr", "Beskrivelse", "Beløp", "Nobbnr", "Artnr"]].copy()
 
-    if len(ukjente_varer) > 0:
-        print(f"  ℹ {len(ukjente_varer)} ukjente varer (ingen kategorier)")
+# ----------------------------------------------------------------------------
+# Behandling av opplastede filer (samme logikk som /process i den lokale appen)
+# ----------------------------------------------------------------------------
+
+def process_files(
+    pdf_files: List[Tuple[str, bytes]],
+    category_name: str,
+    category_bytes: bytes,
+    progress: Optional[Callable[[int, int, str], None]] = None,
+) -> Dict[str, Any]:
+    suffix = Path(category_name).suffix.lower()
+    temp_dir = Path(tempfile.mkdtemp(prefix="optimera_streamlit_"))
+    TEMP_DIRS.append(temp_dir)
+    try:
+        category_path = temp_dir / f"kategorisering{suffix}"
+        category_path.write_bytes(category_bytes)
+
+        database = load_database(category_path)
+        parser = InvoiceParser(debug=False)
+        all_rows: List[Dict] = []
+        file_results: List[Dict[str, Any]] = []
+
+        total = len(pdf_files)
+        for number, (filename, content) in enumerate(pdf_files, start=1):
+            if not filename:
+                continue
+            if progress:
+                progress(number - 1, total, filename)
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename).name)
+            pdf_path = temp_dir / f"{number:03d}_{safe_name}"
+            pdf_path.write_bytes(content)
+            pages = get_filtered_pages_from_pdf(str(pdf_path))
+            rows = parser.parse_pdf_filtered(str(pdf_path), pages) if pages else []
+            all_rows.extend(rows)
+            file_results.append({"Fil": filename, "Sider": len(pages), "Varelinjer": len(rows)})
+            pdf_path.unlink(missing_ok=True)  # PDF-en trengs ikke etter parsing
+
+        if not all_rows:
+            raise ValueError("Ingen varelinjer ble funnet. Kontroller at PDF-ene inneholder 'Side X av Y'.")
+
+        lines = pd.DataFrame(all_rows).rename(columns={"Nobb-nr": "Nobbnr", "Art-nr": "Artnr"})
+        for col in ["Fakturanr", "Nobbnr", "Artnr", "Beskrivelse", "Beløp"]:
+            if col not in lines.columns:
+                lines[col] = ""
+        lines, zero_removed = remove_zero_amounts(lines)
+        if lines.empty:
+            raise ValueError("Alle funne varelinjer hadde Beløp = 0.")
+        lines.insert(0, "LinjeID", [str(i + 1) for i in range(len(lines))])
+        lines["Fag"] = ""
+        lines["Område"] = ""
+        lines = categorise_lines(lines, database)
+        if progress:
+            progress(total, total, "")
+    except Exception:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+
+    return {
+        "temp_dir": temp_dir,
+        "category_path": category_path,
+        "category_name": category_name,
+        "category_bytes": category_bytes,
+        "database": database,
+        "lines": lines,
+        "zero_removed": zero_removed,
+        "file_results": file_results,
+    }
+
+
+# ----------------------------------------------------------------------------
+# Sider
+# ----------------------------------------------------------------------------
+
+def page_upload() -> None:
+    ss = st.session_state
+
+    if "lines" in ss:
+        st.subheader("Pågående behandling")
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Varelinjer etter nullfilter", len(ss["lines"]))
+        m2.metric("Nullbeløp fjernet", ss.get("zero_removed", 0))
+        m3.metric("Varer uten spesifikasjon", len(ss["unknown"]))
+        if ss.get("file_results"):
+            with st.expander("Resultat per fil"):
+                st.dataframe(pd.DataFrame(ss["file_results"]), hide_index=True, width="stretch")
+        st.divider()
+
+    st.header("Last opp filer")
+    pdfs = st.file_uploader("PDF-fakturaer", type=["pdf"], accept_multiple_files=True, key="pdf_uploader")
+    category = st.file_uploader("Kategoriseringsfil", type=["xlsx", "xlsm"], key="category_uploader")
+    st.caption(
+        "Alle varelinjer der Beløp er nøyaktig 0 fjernes før visning, administrasjon og eksport. "
+        "Negative kredittrader beholdes."
+    )
+
+    if not st.button("Les fakturaer", type="primary"):
+        return
+
+    if not category or not pdfs:
+        st.error("Velg både fakturaer og kategoriseringsfil.")
+        return
+    if Path(category.name).suffix.lower() not in {".xlsx", ".xlsm"}:
+        st.error("Kategoriseringsfilen må være .xlsx eller .xlsm.")
+        return
+
+    bar = st.progress(0.0, text="Starter ...")
+
+    def on_progress(done: int, total: int, filename: str) -> None:
+        text = f"Leser {filename} ({done + 1} av {total}) ..." if filename else "Kategoriserer varelinjer ..."
+        bar.progress(min(done / max(total, 1), 1.0), text=text)
+
+    try:
+        result = process_files(
+            [(f.name, f.getvalue()) for f in pdfs],
+            category.name,
+            category.getvalue(),
+            progress=on_progress,
+        )
+    except Exception as exc:
+        bar.empty()
+        st.error(f"Behandlingen stoppet: {exc}")
+        return
+    bar.empty()
+
+    # Fjern forrige behandling (og tilhørende temp-mappe) og lagre den nye
+    old_dir = ss.get("temp_dir")
+    for key in RESULT_KEYS + [k for k in list(ss.keys()) if k.startswith(("sel_", "ver_"))]:
+        ss.pop(key, None)
+    if old_dir:
+        shutil.rmtree(old_dir, ignore_errors=True)
+    ss.update(result)
+    refresh_derived()
+
+    flash(
+        f"Fant {len(ss['lines'])} varelinjer. "
+        f"{ss['zero_removed']} varelinje(r) med Beløp = 0 ble fjernet.",
+        "success",
+    )
+    goto("Varelinjer og fag")
+
+
+def page_lines() -> None:
+    ss = st.session_state
+    if not require_ready():
+        return
+    lines: pd.DataFrame = ss["lines"]
+    database = ss["database"]
+
+    assigned = sum(not is_blank(v) for v in lines["Fag"])
+    st.header("Varelinjer og fag")
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Varelinjer", len(lines))
+    m2.metric("Med fag", assigned)
+    m3.metric("Nullbeløp fjernet", ss.get("zero_removed", 0))
+
+    fag_to_area = database["fag_to_area"]
+    c1, c2, c3 = st.columns([3, 3, 1], vertical_alignment="bottom")
+    query = c1.text_input("Søk", key="line_search", placeholder="Faktura, varenummer, beskrivelse …")
+    fag_choice = c2.selectbox(
+        "Fag for valgte varer",
+        [""] + list(fag_to_area.keys()),
+        format_func=lambda f: "Velg fag" if not f else f"{f} — {fag_to_area[f]}",
+        key="line_fag",
+    )
+    assign_clicked = c3.button("Tildel fag", type="primary", key="line_assign")
+
+    view = pd.DataFrame({
+        "_id": lines["LinjeID"].astype(str),
+        "Fakturanr": lines["Fakturanr"].map(clean_text),
+        "Artnr": lines["Artnr"].map(clean_text),
+        "Nobbnr": lines["Nobbnr"].map(clean_text),
+        "Beskrivelse": lines["Beskrivelse"].map(clean_text),
+        "Beløp": lines["Beløp"].map(format_amount),
+        "Fag": lines["Fag"].map(clean_text),
+        "Område": lines["Område"].map(clean_text),
+        "Spesifikasjon": lines["Spesifikasjon"].map(clean_text),
+        "Frikode": lines["Frikode"].map(clean_text),
+        "Kilde": lines["Kilde"].map(clean_text),
+    })
+    view = filter_view(view, query, skip_columns=["_id"])
+
+    st.caption(
+        "Kryss av linjene du vil gi fag. Bruk søk + «Velg synlige», eller «Fra # / Til #» + «Velg område» "
+        "for å velge en rekke linjer. Du kan også klikke og dra nedover Velg-kolonnen."
+    )
+    selected = selection_table(view, "lines")
+
+    if assign_clicked:
+        fag = norm_id(fag_choice)
+        if not selected or fag not in fag_to_area:
+            flash("Velg minst én varelinje og et gyldig fag.", "warning")
+        else:
+            mask = ss["lines"]["LinjeID"].astype(str).isin(selected)
+            ss["lines"].loc[mask, "Fag"] = fag
+            with st.spinner("Oppdaterer kategorisering ..."):
+                ss["lines"] = categorise_lines(ss["lines"], database)
+                refresh_derived()
+            flash(f"Fag {fag} ble tildelt {int(mask.sum())} varelinje(r).", "success")
+            reset_selection("lines")
+        st.rerun()
+
+
+def page_admin() -> None:
+    ss = st.session_state
+    if not require_ready():
+        return
+    database = ss["database"]
+    products: List[Dict[str, Any]] = ss["unknown"]
+    specs: List[Dict[str, Any]] = ss["spec_options"]
+
+    st.header("Administrer varer")
+    st.write(
+        "Alle fakturavarer uten spesifikasjon vises her. Velg flere varer og gi dem samme spesifikasjon."
+    )
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Varer uten spesifikasjon", len(products))
+    m2.metric("Spesifikasjon/frikode-kombinasjoner", len(specs))
+    m3.metric("Rader i Egne", len(database["Egne"]))
+
+    st.subheader("Varer uten spesifikasjon")
+    spec_lookup = {(x["Spesifikasjon"], x["Frikode"]): x for x in specs}
+
+    c1, c2, c3 = st.columns([3, 3, 1], vertical_alignment="bottom")
+    query = c1.text_input("Søk", key="admin_search", placeholder="Artnr, Nobbnr eller beskrivelse …")
+    spec_choice = c2.selectbox(
+        "Spesifikasjon for alle valgte",
+        [None] + list(spec_lookup.keys()),
+        format_func=lambda k: "Velg spesifikasjon" if k is None else f"{k[0]} — {k[1] or 'uten frikode'}",
+        key="admin_spec",
+    )
+    assign_clicked = c3.button("Tildel valgte", type="primary", key="admin_assign", disabled=not products)
+
+    selected: set = set()
+    if products:
+        view = pd.DataFrame({
+            "_id": [p["id"] for p in products],
+            "Artnr": [clean_text(p["Artnr"]) for p in products],
+            "Nobbnr": [clean_text(p["Nobbnr"]) for p in products],
+            "Beskrivelse": [clean_text(p["Beskrivelse"]) for p in products],
+            "Varegruppe": [clean_text(p["Varegruppenavn"]) for p in products],
+            "Fakturaer": [clean_text(p["Fakturaer"]) for p in products],
+            "Linjer": [p["Linjer"] for p in products],
+            "Summert beløp": [format_amount(p["Beløp"]) for p in products],
+        })
+        view = filter_view(view, query, skip_columns=["_id"])
+        st.caption("Valgene lagres i Egne, som alltid overstyrer Variasjon og Linjer.")
+        selected = selection_table(view, "admin")
     else:
-        print(f"  ✓ Alle varer fikk kategorier")
+        st.info("Alle varer har spesifikasjon.")
 
-    # Behold arket i resultatfilen, men gjør det tomt uten å slå opp variasjonsvarer.
-    variasjonskolonner = [
-        "Fakturanr", "Beløp", "Nobbnr", "Artnr", "Spesifikasjon",
-        "Fag", "Område", "Frikode", "Beskrivelse",
-    ]
-    variasjoner = pd.DataFrame(columns=variasjonskolonner)
-
-    # Debug: Vis hva vi fikk i Vareoversikt
-    if debug:
-        print(f"  Debug: Vareoversikt kolonner: {vareoversikt.columns.tolist()}")
-        print(f"  Debug: Første 3 Nobbnr fra Vareoversikt: {vareoversikt['Nobbnr'].head(3).tolist()}")
-
-    # Kategorisert (unike kombinasjoner med summert beløp)
-    kategorisert_temp = vareoversikt.dropna(
-        subset=["Spesifikasjon", "Frikode"]
-    ).copy()
-
-    if not kategorisert_temp.empty:
-        kategorisert = (
-            kategorisert_temp
-            .groupby(
-                ["Fakturanr", "Spesifikasjon", "Fag", "Område", "Frikode"],
-                as_index=False,
+    if assign_clicked:
+        if not selected:
+            flash("Velg minst én vare.", "warning")
+        elif spec_choice is None or spec_choice not in spec_lookup:
+            flash("Velg en gyldig spesifikasjon.", "warning")
+        else:
+            option = spec_lookup[spec_choice]
+            by_id = {p["id"]: p for p in products}
+            updated = 0
+            for item_id in selected:
+                product = by_id.get(item_id)
+                if product:
+                    upsert_own_product(database, product, option["Spesifikasjon"], option["Frikode"])
+                    updated += 1
+            with st.spinner("Oppdaterer kategorisering ..."):
+                ss["lines"] = categorise_lines(ss["lines"], database)
+                refresh_derived()
+            flash(
+                f"{updated} vare(r) fikk spesifikasjon {option['Spesifikasjon']} og ble lagret i Egne.",
+                "success",
             )
-            .agg({"Beløp": "sum"})
-            .rename(columns={"Beløp": "Summert Beløp"})
-            .sort_values(by=["Fakturanr", "Spesifikasjon", "Fag", "Område", "Frikode"])
-            .reset_index(drop=True)
-        )
-    else:
-        kategorisert = pd.DataFrame(
-            columns=[
-                "Fakturanr", "Spesifikasjon", "Fag", "Område", "Frikode",
-                "Summert Beløp",
-            ]
-        )
+            reset_selection("admin")
+        st.rerun()
 
-    kategorisert = kategorisert[
-        [
-            "Fakturanr", "Spesifikasjon", "Fag", "Område",
-            "Frikode", "Summert Beløp",
-        ]
-    ]
-
-    # Skriv til Excel
-    with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
-        kategorisert.to_excel(writer, sheet_name="Kategorisert", index=False)
-        vareoversikt.to_excel(writer, sheet_name="Vareoversikt", index=False)
-        ukjente_varer.to_excel(writer, sheet_name="Ukjente varer", index=False)
-        variasjoner.to_excel(writer, sheet_name="Varer med variasjon", index=False)
-
-    wb = load_workbook(output_file)
-    ws_vare = wb["Vareoversikt"]
-    ws_kat = wb["Kategorisert"]
-    ws_var = wb["Varer med variasjon"]
-
-    ws_vare.freeze_panes = "A2"
-    ws_kat.freeze_panes = "A2"
-    ws_var.freeze_panes = "A2"
-    wb.save(output_file)
+    st.subheader("Oversikt over alle spesifikasjoner")
+    spec_query = st.text_input("Søk etter spesifikasjon eller frikode …", key="spec_search")
+    spec_view = pd.DataFrame({
+        "Spesifikasjon": [x["Spesifikasjon"] for x in specs],
+        "Frikode": [x["Frikode"] for x in specs],
+        "Forekomster": [x["Antall"] for x in specs],
+        "Kilder": [x["Kilder"] for x in specs],
+    })
+    spec_view = filter_view(spec_view, spec_query, skip_columns=[])
+    st.dataframe(spec_view, hide_index=True, width="stretch", height=400)
 
 
-# ============================================================================
-# DEL 4: STREAMLIT-APP
-# ============================================================================
+def page_download() -> None:
+    ss = st.session_state
+    if not require_ready():
+        return
+    lines: pd.DataFrame = ss["lines"]
 
-ProgressCallback = Optional[Callable[[float, str], None]]
-OMRADE_BY_CODE = {"0": "", "01": "RD", "05": "BE", "12": "TØ"}
+    unassigned = int(lines["Fag"].map(is_blank).sum())
+    st.header("Last ned")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Varelinjer", len(lines))
+    m2.metric("Linjer uten fag", unassigned)
+    m3.metric("Varer uten spesifikasjon", len(ss["unknown"]))
+    m4.metric("Nullbeløp fjernet", ss.get("zero_removed", 0))
 
+    st.subheader("Resultat fra fakturasplittingen")
+    st.write("Inneholder Kategorisert, Vareoversikt, Ukjente varer og Varer med variasjon. Nullbeløp er fjernet.")
+    st.download_button(
+        "Last ned resultatfil",
+        data=output_workbook(lines).getvalue(),
+        file_name="Optimera_fakturaresultat.xlsx",
+        mime=SPREADSHEET_MIME,
+        type="primary",
+    )
 
-def assign_code_to_lines(
-    lines: pd.DataFrame, selected_rows: List[int], code: str
-) -> pd.DataFrame:
-    """Tildel kode, fag og område til valgte varelinjer."""
-    if code not in OMRADE_BY_CODE:
-        raise ValueError("Kode må være 0, 01, 05 eller 12.")
-    if not selected_rows:
-        raise ValueError("Velg minst én varelinje før du tildeler kode.")
-    if any(row < 0 or row >= len(lines) for row in selected_rows):
-        raise ValueError("Utvalget inneholder en ugyldig varelinje.")
-
-    updated = lines.copy()
-    if "Kode" not in updated.columns:
-        updated["Kode"] = ""
-    if "Fag" not in updated.columns:
-        updated["Fag"] = ""
-    if "Område" not in updated.columns:
-        updated["Område"] = ""
-
-    selected_index = updated.index.take(selected_rows)
-    updated.loc[selected_index, "Kode"] = code
-    updated.loc[selected_index, "Fag"] = "" if code == "0" else code
-    updated.loc[selected_index, "Område"] = OMRADE_BY_CODE[code]
-    return updated
-
-
-def _safe_filename(name: str, fallback: str) -> str:
-    """Gjør et opplastet filnavn trygt å bruke i en midlertidig mappe."""
-    filename = Path(name or fallback).name
-    filename = re.sub(r"[^A-Za-z0-9._-]+", "_", filename)
-    return filename or fallback
+    st.subheader("Oppdatert kategoriseringsfil")
+    st.write("Originalfilens ark beholdes, og Egne oppdateres med tildelingene.")
+    category_path: Path = ss["category_path"]
+    if not category_path.exists():  # temp-filen kan være ryddet bort – skriv den på nytt
+        category_path.parent.mkdir(parents=True, exist_ok=True)
+        category_path.write_bytes(ss["category_bytes"])
+    stem = Path(ss.get("category_name", "Kategoriseringsfil.xlsx")).stem
+    st.download_button(
+        "Last ned kategoriseringsfil",
+        data=updated_category_workbook(category_path, ss["database"]).getvalue(),
+        file_name=f"{stem}_oppdatert{category_path.suffix}",
+        mime=SPREADSHEET_MIME,
+    )
 
 
-def _write_uploaded_file(uploaded_file: Any, target: Path) -> None:
-    """Skriv en Streamlit UploadedFile til disk i den midlertidige arbeidsmappen."""
-    target.write_bytes(uploaded_file.getvalue())
-
-
-def _uploaded_files_signature(pdf_files: List[Any], category_file: Any) -> str:
-    """Signatur som hindrer at et gammelt resultat vises etter at inputfilene endres."""
-    digest = hashlib.sha256()
-    for uploaded_file in [*pdf_files, category_file]:
-        digest.update((uploaded_file.name or "").encode("utf-8", errors="ignore"))
-        digest.update(uploaded_file.getvalue())
-    return digest.hexdigest()
-
-
-def _count_output_rows(output_file: Path) -> Dict[str, int]:
-    """Tell datarader i hvert resultatark, uten å ta med overskriftsraden."""
-    workbook = load_workbook(output_file, read_only=True, data_only=True)
-    try:
-        return {
-            sheet_name: max(workbook[sheet_name].max_row - 1, 0)
-            for sheet_name in workbook.sheetnames
-        }
-    finally:
-        workbook.close()
-
-
-def parse_uploaded_files(
-    pdf_uploads: List[Any],
-    category_upload: Any,
-    debug: bool = False,
-    progress_callback: ProgressCallback = None,
-) -> Dict[str, Any]:
-    """
-    Les fakturalinjene fra PDF-filene, men vent med eksport til kodene er valgt.
-
-    Alle opplastede filer lagres kun i en midlertidig mappe under kjøringen.
-    Mappen slettes automatisk når behandlingen er ferdig.
-    """
-    if not pdf_uploads:
-        raise ValueError("Last opp minst én PDF-faktura.")
-    if category_upload is None:
-        raise ValueError("Last opp kategoriseringsfilen.")
-
-    log_buffer = io.StringIO()
-
-    def report(value: float, message: str) -> None:
-        if progress_callback:
-            progress_callback(max(0.0, min(float(value), 1.0)), message)
-
-    try:
-        with redirect_stdout(log_buffer):
-            with tempfile.TemporaryDirectory(prefix="optimera_streamlit_") as temp_dir:
-                work_dir = Path(temp_dir)
-
-                category_suffix = Path(category_upload.name or "").suffix.lower()
-                if category_suffix not in {".xlsx", ".xlsm"}:
-                    raise ValueError(
-                        "Kategoriseringsfilen må være en .xlsx- eller .xlsm-fil."
-                    )
-
-                category_path = work_dir / (
-                    "kategorisering" + category_suffix
-                )
-                _write_uploaded_file(category_upload, category_path)
-
-                # Gi en tydelig feil før PDF-behandlingen dersom obligatorisk ark mangler.
-                with pd.ExcelFile(category_path, engine="openpyxl") as category_workbook:
-                    if "Linjer" not in category_workbook.sheet_names:
-                        available = ", ".join(category_workbook.sheet_names) or "ingen"
-                        raise ValueError(
-                            "Kategoriseringsfilen mangler arket 'Linjer'. "
-                            f"Tilgjengelige ark: {available}."
-                        )
-
-                parser = InvoiceParser(debug=debug)
-                all_parsed_data: List[Dict] = []
-                file_results: List[Dict[str, Any]] = []
-                total_relevant_pages = 0
-                number_of_files = len(pdf_uploads)
-
-                for index, pdf_upload in enumerate(pdf_uploads, start=1):
-                    display_name = pdf_upload.name or f"faktura_{index}.pdf"
-                    safe_name = _safe_filename(display_name, f"faktura_{index}.pdf")
-                    if not safe_name.lower().endswith(".pdf"):
-                        safe_name += ".pdf"
-                    pdf_path = work_dir / f"{index:03d}_{safe_name}"
-                    _write_uploaded_file(pdf_upload, pdf_path)
-
-                    report(
-                        0.05 + (index - 1) / max(number_of_files, 1) * 0.60,
-                        f"Behandler {display_name} ({index} av {number_of_files}) …",
-                    )
-
-                    try:
-                        filtered_pages = get_filtered_pages_from_pdf(str(pdf_path))
-                        total_relevant_pages += len(filtered_pages)
-
-                        if not filtered_pages:
-                            file_results.append(
-                                {
-                                    "Fil": display_name,
-                                    "Relevante sider": 0,
-                                    "Varelinjer": 0,
-                                    "Status": "Hoppet over – fant ikke 'Side X av Y'",
-                                }
-                            )
-                            continue
-
-                        parsed_rows = parser.parse_pdf_filtered(
-                            str(pdf_path), filtered_pages
-                        )
-                        all_parsed_data.extend(parsed_rows)
-                        file_results.append(
-                            {
-                                "Fil": display_name,
-                                "Relevante sider": len(filtered_pages),
-                                "Varelinjer": len(parsed_rows),
-                                "Status": "OK",
-                            }
-                        )
-                    except Exception as exc:
-                        raise RuntimeError(
-                            f"Kunne ikke behandle '{display_name}': {exc}"
-                        ) from exc
-
-                if not all_parsed_data:
-                    raise ValueError(
-                        "Ingen fakturalinjer ble funnet. Kontroller at PDF-ene er "
-                        "Optimera-fakturaer med teksten 'Side X av Y'."
-                    )
-
-                report(0.70, "Forbereder varelinjene for koding …")
-                df_parsed = pd.DataFrame(all_parsed_data)
-
-                # Behold samme normalisering som i skrivebordsversjonen.
-                for column in df_parsed.columns:
-                    df_parsed[column] = (
-                        df_parsed[column]
-                        .astype(str)
-                        .replace("nan", "")
-                        .fillna("")
-                    )
-                df_parsed = df_parsed.rename(
-                    columns={"Nobb-nr": "Nobbnr", "Art-nr": "Artnr"}
-                )
-                df_parsed.insert(0, "Varelinje", range(1, len(df_parsed) + 1))
-                df_parsed["Kode"] = ""
-                df_parsed["Fag"] = ""
-                df_parsed["Område"] = ""
-
-                invoice_column = finn_kolonnenavn(df_parsed, "fakturanr")
-                invoice_count = (
-                    int(df_parsed[invoice_column].replace("", pd.NA).nunique())
-                    if invoice_column
-                    else 0
-                )
-
-                report(1.0, "Varelinjene er klare for koding")
-                return {
-                    "parsed_data": df_parsed,
-                    "parsed_lines": len(all_parsed_data),
-                    "invoice_count": invoice_count,
-                    "pdf_count": number_of_files,
-                    "relevant_pages": total_relevant_pages,
-                    "file_results": file_results,
-                    "log": log_buffer.getvalue(),
-                }
-    except Exception as exc:
-        # Loggen vises bare i appen når brukeren har slått på feilsøkingsmodus.
-        setattr(exc, "debug_log", log_buffer.getvalue())
-        raise
-
-
-def create_result(
-    parsed_result: Dict[str, Any],
-    category_upload: Any,
-    debug: bool = False,
-    progress_callback: ProgressCallback = None,
-) -> Dict[str, Any]:
-    """Bygg Excel-resultatet etter at alle fakturalinjer har fått en kode."""
-    if category_upload is None:
-        raise ValueError("Last opp kategoriseringsfilen.")
-
-    parsed_data = parsed_result["parsed_data"].copy()
-    if "Kode" not in parsed_data.columns or serie_tom(parsed_data["Kode"]).any():
-        raise ValueError("Alle varelinjer må få en kode før resultatet kan lages.")
-
-    invalid_codes = set(parsed_data["Kode"].astype(str)) - set(OMRADE_BY_CODE)
-    if invalid_codes:
-        raise ValueError(
-            "Ugyldige koder funnet: " + ", ".join(sorted(invalid_codes))
-        )
-    parsed_data["Fag"] = parsed_data["Kode"].astype(str).replace("0", "")
-    parsed_data["Område"] = parsed_data["Kode"].astype(str).map(OMRADE_BY_CODE)
-
-    log_buffer = io.StringIO()
-
-    def report(value: float, message: str) -> None:
-        if progress_callback:
-            progress_callback(max(0.0, min(float(value), 1.0)), message)
-
-    category_suffix = Path(category_upload.name or "").suffix.lower()
-    if category_suffix not in {".xlsx", ".xlsm"}:
-        raise ValueError("Kategoriseringsfilen må være en .xlsx- eller .xlsm-fil.")
-
-    try:
-        with redirect_stdout(log_buffer):
-            with tempfile.TemporaryDirectory(prefix="optimera_streamlit_") as temp_dir:
-                work_dir = Path(temp_dir)
-                category_path = work_dir / ("kategorisering" + category_suffix)
-                _write_uploaded_file(category_upload, category_path)
-                output_path = work_dir / "Optimera_fakturaresultat.xlsx"
-
-                report(0.75, "Kategoriserer varelinjer og bygger Excel-filen …")
-                kategoriser_og_eksporter(
-                    parsed_data,
-                    str(category_path),
-                    str(output_path),
-                    debug=debug,
-                )
-
-                report(0.94, "Leser resultat og lager forhåndsvisning …")
-                row_counts = _count_output_rows(output_path)
-                preview = pd.read_excel(
-                    output_path,
-                    sheet_name="Vareoversikt",
-                    engine="openpyxl",
-                    nrows=100,
-                    dtype={"Fag": str},
-                )
-                excel_bytes = output_path.read_bytes()
-
-                report(1.0, "Ferdig")
-                return {
-                    "excel_bytes": excel_bytes,
-                    "parsed_lines": parsed_result["parsed_lines"],
-                    "invoice_count": parsed_result["invoice_count"],
-                    "pdf_count": parsed_result["pdf_count"],
-                    "relevant_pages": parsed_result["relevant_pages"],
-                    "row_counts": row_counts,
-                    "file_results": parsed_result["file_results"],
-                    "preview": preview,
-                    "log": parsed_result["log"] + log_buffer.getvalue(),
-                }
-    except Exception as exc:
-        setattr(exc, "debug_log", parsed_result["log"] + log_buffer.getvalue())
-        raise
-
-
-def _normalise_output_name(name: str) -> str:
-    filename = _safe_filename(name.strip(), "Optimera_fakturaresultat.xlsx")
-    if not filename.lower().endswith(".xlsx"):
-        filename += ".xlsx"
-    return filename
-
+# ----------------------------------------------------------------------------
+# Oppstart
+# ----------------------------------------------------------------------------
 
 def main() -> None:
-    st.set_page_config(
-        page_title="Optimera fakturabehandling",
-        page_icon="📄",
-        layout="wide",
-    )
-
+    st.set_page_config(page_title="Optimera fakturabehandling", page_icon="🧾", layout="wide")
     st.title("Optimera fakturabehandling")
-    st.write(
-        "Last opp én eller flere Optimera-fakturaer og kategoriseringsfilen. "
-        "Se gjennom varelinjene, tildel fagkode til hver linje og last deretter "
-        "ned Excel-resultatet."
-    )
 
-    with st.sidebar:
-        st.header("Innstillinger")
-        debug = st.checkbox(
-            "Feilsøkingsmodus",
-            value=False,
-            help="Vis teknisk logg og full feilmelding. Brukes ved feilsøking.",
-        )
-        output_name = st.text_input(
-            "Navn på resultatfil",
-            value="Optimera_fakturaresultat.xlsx",
-        )
-        st.divider()
-        st.caption(
-            "Filene behandles i en midlertidig mappe og slettes fra "
-            "arbeidsområdet når kjøringen er ferdig."
-        )
+    if "_goto" in st.session_state:
+        st.session_state["page"] = st.session_state.pop("_goto")
+    page = st.radio("Meny", PAGES, key="page", horizontal=True, label_visibility="collapsed")
+    st.divider()
+    show_flashes()
 
-    left, right = st.columns(2)
-    with left:
-        st.subheader("1. Fakturaer")
-        pdf_uploads = st.file_uploader(
-            "Last opp PDF-fakturaer",
-            type=["pdf"],
-            accept_multiple_files=True,
-            help="Du kan velge flere PDF-filer samtidig.",
-        )
-
-    with right:
-        st.subheader("2. Kategoriseringsfil")
-        category_upload = st.file_uploader(
-            "Last opp Excel-filen med kategorier",
-            type=["xlsx", "xlsm"],
-            accept_multiple_files=False,
-            help="Filen må inneholde arket 'Linjer'.",
-        )
-
-    if pdf_uploads:
-        total_mb = sum(upload.size for upload in pdf_uploads) / (1024 * 1024)
-        st.info(
-            f"Valgt {len(pdf_uploads)} PDF-fil(er), totalt {total_mb:.1f} MB."
-        )
-        with st.expander("Vis valgte PDF-filer"):
-            for uploaded_file in pdf_uploads:
-                st.write(f"• {uploaded_file.name}")
-
-    ready = bool(pdf_uploads) and category_upload is not None
-    current_signature = (
-        _uploaded_files_signature(pdf_uploads, category_upload) if ready else None
-    )
-
-    # Fjern parseresultat og eksport dersom brukeren bytter inputfiler.
-    if st.session_state.get("optimera_input_signature") != current_signature:
-        st.session_state.pop("optimera_parse_result", None)
-        st.session_state.pop("optimera_result", None)
-        st.session_state.pop("optimera_table_version", None)
-        st.session_state.pop("optimera_selected_code", None)
-        st.session_state["optimera_input_signature"] = current_signature
-
-    st.subheader("3. Behandle")
-    parse_clicked = st.button(
-        "Les fakturaer og vis varelinjer",
-        type="primary",
-        disabled=not ready,
-        use_container_width=True,
-    )
-
-    if not ready:
-        st.caption("Last opp både PDF-fakturaer og kategoriseringsfil for å fortsette.")
-
-    if parse_clicked:
-        progress = st.progress(0, text="Starter …")
-
-        def update_progress(value: float, message: str) -> None:
-            progress.progress(value, text=message)
-
-        try:
-            parsed_result = parse_uploaded_files(
-                pdf_uploads=pdf_uploads,
-                category_upload=category_upload,
-                debug=debug,
-                progress_callback=update_progress,
-            )
-            st.session_state["optimera_parse_result"] = parsed_result
-            st.session_state.pop("optimera_result", None)
-        except Exception as exc:
-            st.session_state.pop("optimera_parse_result", None)
-            st.session_state.pop("optimera_result", None)
-            progress.empty()
-            st.error(f"Behandlingen stoppet: {exc}")
-            if debug:
-                debug_log = getattr(exc, "debug_log", "")
-                if debug_log:
-                    with st.expander("Teknisk logg", expanded=True):
-                        st.code(debug_log)
-                with st.expander("Full feilmelding", expanded=True):
-                    st.code("".join(traceback.format_exception(exc)))
-        else:
-            progress.progress(1.0, text="Varelinjene er klare")
-
-    parsed_result = st.session_state.get("optimera_parse_result")
-    if parsed_result:
-        st.subheader("4. Gå gjennom varelinjene og tildel fag")
-        lines = parsed_result["parsed_data"]
-        table_version = int(st.session_state.get("optimera_table_version", 0))
-        display_columns = [
-            column for column in [
-                "Varelinje", "Fakturanr", "Nobbnr", "Artnr",
-                "Beskrivelse", "Beløp", "Kode", "Fag", "Område",
-            ]
-            if column in lines.columns
-        ]
-        table_event = st.dataframe(
-            lines[display_columns],
-            use_container_width=True,
-            hide_index=True,
-            on_select="rerun",
-            selection_mode="multi-row",
-            key=f"optimera_line_table_{table_version}",
-        )
-        selected_rows = table_event.selection.rows
-
-        code_labels = {
-            "": "Velg kode",
-            "0": "0 — tomt fag og område",
-            "01": "01 — RD",
-            "05": "05 — BE",
-            "12": "12 — TØ",
-        }
-        selected_code = st.selectbox(
-            "Kode for valgte varelinjer",
-            options=["", *OMRADE_BY_CODE],
-            format_func=lambda code: code_labels[code],
-            help="Velg én eller flere rader i tabellen, velg kode og tildel den.",
-            key="optimera_selected_code",
-        )
-        if st.button(
-            f"Tildel kode til {len(selected_rows)} valgte varelinjer",
-            disabled=not selected_rows or not selected_code,
-            key="optimera_assign_code",
-        ):
-            updated_lines = assign_code_to_lines(lines, selected_rows, selected_code)
-            parsed_result["parsed_data"] = updated_lines
-            st.session_state["optimera_parse_result"] = parsed_result
-            st.session_state.pop("optimera_result", None)
-            st.session_state["optimera_table_version"] = table_version + 1
-            st.rerun()
-
-        unassigned_mask = serie_tom(lines["Kode"])
-        unassigned_count = int(unassigned_mask.sum())
-        assigned_count = len(lines) - unassigned_count
-        st.write(f"Fagkode tildelt: {assigned_count} av {len(lines)} varelinjer.")
-        if unassigned_count:
-            st.warning(
-                f"{unassigned_count} varelinje(r) mangler kode. "
-                "Du må tildele en kode til alle linjer før summering."
-            )
-        else:
-            st.success("Alle varelinjer har fått en kode.")
-
-        with st.expander("Resultat per PDF"):
-            st.dataframe(
-                pd.DataFrame(parsed_result["file_results"]),
-                use_container_width=True,
-                hide_index=True,
-            )
-
-        if st.button(
-            "Fullfør koding og lag Excel-resultat",
-            type="primary",
-            disabled=unassigned_count > 0,
-            use_container_width=True,
-            key="optimera_create_result",
-        ):
-            progress = st.progress(0, text="Bygger Excel-resultatet …")
-
-            def update_export_progress(value: float, message: str) -> None:
-                progress.progress(value, text=message)
-
-            try:
-                result = create_result(
-                    parsed_result=parsed_result,
-                    category_upload=category_upload,
-                    debug=debug,
-                    progress_callback=update_export_progress,
-                )
-                st.session_state["optimera_result"] = result
-            except Exception as exc:
-                st.session_state.pop("optimera_result", None)
-                progress.empty()
-                st.error(f"Behandlingen stoppet: {exc}")
-                if debug:
-                    debug_log = getattr(exc, "debug_log", "")
-                    if debug_log:
-                        with st.expander("Teknisk logg", expanded=True):
-                            st.code(debug_log)
-                    with st.expander("Full feilmelding", expanded=True):
-                        st.code("".join(traceback.format_exception(exc)))
-            else:
-                progress.progress(1.0, text="Ferdig")
-
-    result = st.session_state.get("optimera_result")
-    if result:
-        st.success("Fakturabehandlingen er ferdig.")
-
-        row_counts = result["row_counts"]
-        metric_columns = st.columns(4)
-        metric_columns[0].metric("PDF-filer", result["pdf_count"])
-        metric_columns[1].metric("Fakturaer", result["invoice_count"])
-        metric_columns[2].metric("Varelinjer", result["parsed_lines"])
-        metric_columns[3].metric(
-            "Ukjente varer", row_counts.get("Ukjente varer", 0)
-        )
-
-        st.download_button(
-            label="Last ned Excel-resultatet",
-            data=result["excel_bytes"],
-            file_name=_normalise_output_name(output_name),
-            mime=(
-                "application/vnd.openxmlformats-officedocument."
-                "spreadsheetml.sheet"
-            ),
-            type="primary",
-            use_container_width=True,
-        )
-
-        with st.expander("Resultat per PDF"):
-            st.dataframe(
-                pd.DataFrame(result["file_results"]),
-                use_container_width=True,
-                hide_index=True,
-            )
-
-        with st.expander("Forhåndsvis Vareoversikt (maks. 100 rader)"):
-            st.dataframe(
-                result["preview"],
-                use_container_width=True,
-                hide_index=True,
-            )
-
-        st.caption(
-            "Excel-filen inneholder arkene Kategorisert, Vareoversikt, "
-            "Ukjente varer og et tomt ark for Varer med variasjon. "
-            "Kode 0 gir tomt fag og område, men beløpet "
-            "beholdes i summeringen."
-        )
-
-        if debug and result.get("log"):
-            with st.expander("Teknisk logg"):
-                st.code(result["log"])
+    if page == "Last opp":
+        page_upload()
+    elif page == "Varelinjer og fag":
+        page_lines()
+    elif page == "Administrer varer":
+        page_admin()
+    elif page == "Last ned":
+        page_download()
 
 
 if __name__ == "__main__":
