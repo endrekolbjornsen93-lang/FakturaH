@@ -1175,23 +1175,199 @@ def selection_table(view: pd.DataFrame, name: str, height: int = 600) -> set:
     return selected
 
 
-def click_select_table(view: pd.DataFrame, name: str, height: int = 600) -> set:
-    """Tabell der man velger rader ved å klikke dem (Shift = område, Ctrl/Cmd = enkeltvalg)."""
+SHIFT_TABLE_HTML = r'''<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --fg:#31333f; --sec:#f0f2f6; --primary:#ff4b4b; --border:rgba(49,51,63,.2); }
+  html, body { margin:0; padding:0; background:transparent; color:var(--fg);
+               font:14px "Source Sans Pro", "Segoe UI", Arial, sans-serif; }
+  #wrap { overflow:auto; border:1px solid var(--border); border-radius:6px; }
+  table { border-collapse:collapse; width:100%; user-select:none; -webkit-user-select:none; }
+  th { position:sticky; top:0; z-index:1; background:var(--sec); text-align:left;
+       padding:6px 8px; font-weight:600; white-space:nowrap; }
+  td { padding:5px 8px; border-top:1px solid var(--border); vertical-align:top; }
+  tbody tr { cursor:pointer; }
+  tbody tr:hover { background:var(--sec); }
+  tbody tr.sel, tbody tr.sel:hover { background:color-mix(in srgb, var(--primary) 18%, transparent); }
+  .c0 { width:28px; text-align:center; }
+  .box { display:inline-block; width:14px; height:14px; border:1.5px solid var(--fg);
+         border-radius:3px; opacity:.6; position:relative; vertical-align:middle; }
+  tr.sel .box { background:var(--primary); border-color:var(--primary); opacity:1; }
+  tr.sel .box::after { content:""; position:absolute; left:3px; top:0px; width:4px; height:8px;
+                       border:solid #fff; border-width:0 2px 2px 0; transform:rotate(45deg); }
+  .empty { padding:14px; opacity:.7; }
+</style>
+</head>
+<body>
+<div id="wrap"></div>
+<script>
+(function () {
+  var sel = new Set();
+  var ids = [];
+  var last = null;          // sist klikkede radindeks (anker for Shift-klikk)
+  var lastVersion = null;
+  var idsSignature = null;
+  var maxHeight = 500;
+  var wrap = document.getElementById("wrap");
+
+  function post(type, data) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
+  }
+  function sendValue() {
+    var out = ids.filter(function (id) { return sel.has(id); });
+    post("streamlit:setComponentValue", { value: out, dataType: "json" });
+  }
+  function setHeight() {
+    var table = wrap.firstChild;
+    var h = table ? table.offsetHeight : 40;
+    var finalH = Math.min(maxHeight, h + 2);
+    wrap.style.maxHeight = maxHeight + "px";
+    post("streamlit:setFrameHeight", { height: finalH + 4 });
+  }
+  function paint() {
+    var rows = wrap.querySelectorAll("tbody tr");
+    for (var i = 0; i < rows.length; i++) {
+      rows[i].classList.toggle("sel", sel.has(ids[i]));
+    }
+  }
+  function onRowClick(index, ev) {
+    var id = ids[index];
+    var newState = !sel.has(id);
+    if (ev.shiftKey && last !== null) {
+      var a = Math.min(last, index), b = Math.max(last, index);
+      for (var i = a; i <= b; i++) {
+        if (newState) sel.add(ids[i]); else sel.delete(ids[i]);
+      }
+    } else {
+      if (newState) sel.add(id); else sel.delete(id);
+    }
+    last = index;
+    paint();
+    sendValue();
+  }
+  function build(columns, rows) {
+    wrap.innerHTML = "";
+    if (!rows.length) {
+      var d = document.createElement("div");
+      d.className = "empty"; d.textContent = "Ingen rader å vise.";
+      wrap.appendChild(d);
+      return;
+    }
+    var table = document.createElement("table");
+    var thead = document.createElement("thead");
+    var hr = document.createElement("tr");
+    var th0 = document.createElement("th"); th0.className = "c0"; hr.appendChild(th0);
+    columns.forEach(function (c) {
+      var th = document.createElement("th"); th.textContent = c; hr.appendChild(th);
+    });
+    thead.appendChild(hr); table.appendChild(thead);
+    var tbody = document.createElement("tbody");
+    rows.forEach(function (cells, index) {
+      var tr = document.createElement("tr");
+      var td0 = document.createElement("td"); td0.className = "c0";
+      var box = document.createElement("span"); box.className = "box";
+      td0.appendChild(box); tr.appendChild(td0);
+      cells.forEach(function (text) {
+        var td = document.createElement("td"); td.textContent = text; tr.appendChild(td);
+      });
+      tr.addEventListener("mousedown", function (ev) { if (ev.shiftKey) ev.preventDefault(); });
+      tr.addEventListener("click", function (ev) { onRowClick(index, ev); });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+  }
+  function applyTheme(theme) {
+    if (!theme) return;
+    var root = document.documentElement.style;
+    if (theme.textColor) root.setProperty("--fg", theme.textColor);
+    if (theme.secondaryBackgroundColor) root.setProperty("--sec", theme.secondaryBackgroundColor);
+    if (theme.primaryColor) root.setProperty("--primary", theme.primaryColor);
+    root.setProperty("--border", theme.base === "dark" ? "rgba(250,250,250,.2)" : "rgba(49,51,63,.2)");
+    if (theme.font) document.body.style.fontFamily = theme.font;
+  }
+  function render(args, theme) {
+    applyTheme(theme);
+    maxHeight = args.height || 500;
+    var newIds = args.ids || [];
+    var signature = JSON.stringify(newIds);
+    if (signature !== idsSignature) {
+      ids = newIds; idsSignature = signature; last = null;
+      build(args.columns || [], args.rows || []);
+      sel = new Set(args.selected || []);
+      lastVersion = args.version;
+    } else if (args.version !== lastVersion) {
+      sel = new Set(args.selected || []);
+      lastVersion = args.version;
+      last = null;
+    }
+    paint();
+    setHeight();
+  }
+
+  window.addEventListener("message", function (event) {
+    if (event.data && event.data.type === "streamlit:render") {
+      render(event.data.args || {}, event.data.theme);
+    }
+  });
+  post("streamlit:componentReady", { apiVersion: 1 });
+})();
+</script>
+</body>
+</html>
+'''
+
+
+@st.cache_resource
+def _shift_table_component():
+    """Registrer tabellkomponenten (HTML skrives til en temp-mappe, så alt ligger i én .py-fil)."""
+    import streamlit.components.v1 as components
+
+    folder = Path(tempfile.gettempdir()) / "optimera_shift_table"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "index.html").write_text(SHIFT_TABLE_HTML, encoding="utf-8")
+    return components.declare_component("optimera_shift_table", path=str(folder))
+
+
+def shift_select_table(view: pd.DataFrame, name: str, height: int = 520) -> set:
+    """
+    Tabell der man velger varer ved å klikke på dem; Shift-klikk velger alt mellom to klikk.
+    'view' må ha kolonnen '_id' (skjules). Valgene huskes selv om søket endres.
+    Returnerer settet med valgte ID-er.
+    """
+    sel_key, ver_key = f"sel_{name}", f"ver_{name}"
+    st.session_state.setdefault(sel_key, set())
+    st.session_state.setdefault(ver_key, 0)
+
     ids = view["_id"].astype(str).tolist()
-    table = view.drop(columns=["_id"]).reset_index(drop=True)
-    # Nøkkelen følger utvalget, så valget nullstilles når søk eller varelisten endres
+    c1, c2, c3 = st.columns([1.3, 1.1, 4], vertical_alignment="center")
+    if c1.button("Velg synlige", key=f"{name}_all"):
+        st.session_state[sel_key] = set(st.session_state[sel_key]) | set(ids)
+        st.session_state[ver_key] += 1
+    if c2.button("Fjern valg", key=f"{name}_none"):
+        st.session_state[sel_key] = set(st.session_state[sel_key]) - set(ids)
+        st.session_state[ver_key] += 1
+    count_placeholder = c3.empty()
+
+    selected = set(st.session_state[sel_key])
+    table = view.drop(columns=["_id"]).astype(str)
     ids_hash = hashlib.sha1("|".join(ids).encode("utf-8")).hexdigest()[:10]
-    event = st.dataframe(
-        table,
-        key=f"{name}_table_{ids_hash}",
-        on_select="rerun",
-        selection_mode="multi-row",
-        hide_index=True,
-        width="stretch",
+    value = _shift_table_component()(
+        columns=list(table.columns),
+        rows=table.values.tolist(),
+        ids=ids,
+        selected=[i for i in ids if i in selected],
+        version=st.session_state[ver_key],
         height=height,
+        key=f"{name}_shift_{st.session_state[ver_key]}_{ids_hash}",
+        default=None,
     )
-    selected = {ids[i] for i in event.selection.rows if 0 <= i < len(ids)}
-    st.markdown(f"**{len(selected)} valgt**")
+    if value is not None:
+        selected = (selected - set(ids)) | (set(map(str, value)) & set(ids))
+    st.session_state[sel_key] = selected
+    count_placeholder.markdown(f"**{len(selected)} valgt**")
     return selected
 
 
@@ -1441,11 +1617,11 @@ def page_admin() -> None:
         })
         view = filter_view(view, query, skip_columns=["_id"])
         st.caption(
-            "Klikk på en vare for å velge den. Hold Shift for å velge et område, "
-            "eller Ctrl/Cmd for å legge til enkeltvarer. Valgene lagres i Egne, "
-            "som alltid overstyrer Variasjon og Linjer."
+            "Klikk på en vare for å velge den. Klikk på en annen vare mens du holder inne Shift "
+            "for å velge alle varene imellom. Valgene lagres i Egne, som alltid overstyrer "
+            "Variasjon og Linjer."
         )
-        selected = click_select_table(view, "admin")
+        selected = shift_select_table(view, "admin")
     else:
         st.info("Alle varer har spesifikasjon.")
 
@@ -1470,6 +1646,7 @@ def page_admin() -> None:
                 f"{updated} vare(r) fikk spesifikasjon {option['Spesifikasjon']} og ble lagret i Egne.",
                 "success",
             )
+            reset_selection("admin")
         st.rerun()
 
     st.subheader("Oversikt over alle spesifikasjoner")
