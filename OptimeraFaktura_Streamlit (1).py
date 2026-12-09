@@ -798,7 +798,7 @@ def load_database(path: Path) -> Dict[str, Any]:
     groups = read_sheet(path, "Varegrupper")
     if not own.empty:
         nonempty_mask = own.apply(lambda row: any(clean_text(v) for v in row), axis=1)
-        own = own.loc[nonempty_mask].reset_index(drop=True)
+        own = own.loc[nonempty_mask].drop_duplicates().reset_index(drop=True)
     fag_to_area = {
         norm_id(row["Fag"]): clean_text(row["Område"])
         for _, row in codes.iterrows() if norm_id(row["Fag"])
@@ -811,8 +811,16 @@ def load_database(path: Path) -> Dict[str, Any]:
     }
 
 
-def first_match(df: pd.DataFrame, nobb: str, art: str) -> Optional[pd.Series]:
+def first_match(df: pd.DataFrame, nobb: str, art: str, desc: str = "") -> Optional[pd.Series]:
     if df.empty:
+        return None
+    # Varer uten både Nobb-nr og Art-nr (f.eks. Frakt) kobles på beskrivelse
+    if not nobb and not art:
+        if desc and "Beskrivelse" in df.columns:
+            blank_ids = (df["Nobbnr"].map(norm_id) == "") & (df["Artnr"].map(norm_id) == "")
+            matches = df[blank_ids & (df["Beskrivelse"].map(norm_key) == norm_key(desc))]
+            if not matches.empty:
+                return matches.iloc[0]
         return None
     if nobb and "Nobbnr" in df.columns:
         matches = df[df["Nobbnr"].map(norm_id) == nobb]
@@ -844,7 +852,7 @@ def categorise_lines(lines: pd.DataFrame, database: Dict[str, Any]) -> pd.DataFr
     for idx, row in result.iterrows():
         nobb, art = norm_id(row.get("Nobbnr")), norm_id(row.get("Artnr"))
         fag = norm_id(row.get("Fag"))
-        own = first_match(database["Egne"], nobb, art)
+        own = first_match(database["Egne"], nobb, art, clean_text(row.get("Beskrivelse")))
         base = first_match(database["Linjer"], nobb, art)
         if own is not None:
             chosen = own
@@ -938,6 +946,12 @@ def upsert_own_product(database: Dict[str, Any], product: Dict[str, Any], spec: 
         matches = own["Nobbnr"].map(norm_id) == nobb
     elif art:
         matches = own["Artnr"].map(norm_id) == art
+    else:
+        desc_key = norm_key(product.get("Beskrivelse"))
+        matches = (
+            (own["Nobbnr"].map(norm_id) == "") & (own["Artnr"].map(norm_id) == "")
+            & (own["Beskrivelse"].map(norm_key) == desc_key)
+        )
     row = {
         "Artnr": art, "Nobbnr": nobb, "Beskrivelse": clean_text(product.get("Beskrivelse")),
         "Varegruppenummer": "", "Varegruppenavn": clean_text(product.get("Varegruppenavn")),
@@ -1158,6 +1172,26 @@ def selection_table(view: pd.DataFrame, name: str, height: int = 600) -> set:
     selected = (selected - set(ids)) | checked
     st.session_state[sel_key] = selected
     count_placeholder.markdown(f"**{len(selected)} valgt**")
+    return selected
+
+
+def click_select_table(view: pd.DataFrame, name: str, height: int = 600) -> set:
+    """Tabell der man velger rader ved å klikke dem (Shift = område, Ctrl/Cmd = enkeltvalg)."""
+    ids = view["_id"].astype(str).tolist()
+    table = view.drop(columns=["_id"]).reset_index(drop=True)
+    # Nøkkelen følger utvalget, så valget nullstilles når søk eller varelisten endres
+    ids_hash = hashlib.sha1("|".join(ids).encode("utf-8")).hexdigest()[:10]
+    event = st.dataframe(
+        table,
+        key=f"{name}_table_{ids_hash}",
+        on_select="rerun",
+        selection_mode="multi-row",
+        hide_index=True,
+        width="stretch",
+        height=height,
+    )
+    selected = {ids[i] for i in event.selection.rows if 0 <= i < len(ids)}
+    st.markdown(f"**{len(selected)} valgt**")
     return selected
 
 
@@ -1406,8 +1440,12 @@ def page_admin() -> None:
             "Summert beløp": [format_amount(p["Beløp"]) for p in products],
         })
         view = filter_view(view, query, skip_columns=["_id"])
-        st.caption("Valgene lagres i Egne, som alltid overstyrer Variasjon og Linjer.")
-        selected = selection_table(view, "admin")
+        st.caption(
+            "Klikk på en vare for å velge den. Hold Shift for å velge et område, "
+            "eller Ctrl/Cmd for å legge til enkeltvarer. Valgene lagres i Egne, "
+            "som alltid overstyrer Variasjon og Linjer."
+        )
+        selected = click_select_table(view, "admin")
     else:
         st.info("Alle varer har spesifikasjon.")
 
@@ -1432,7 +1470,6 @@ def page_admin() -> None:
                 f"{updated} vare(r) fikk spesifikasjon {option['Spesifikasjon']} og ble lagret i Egne.",
                 "success",
             )
-            reset_selection("admin")
         st.rerun()
 
     st.subheader("Oversikt over alle spesifikasjoner")
